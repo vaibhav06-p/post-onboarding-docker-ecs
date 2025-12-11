@@ -1,0 +1,81 @@
+pipeline {
+  agent any
+
+  environment {
+    AWS_REGION      = "us-east-1"
+    AWS_ACCOUNT_ID  = "168435155003"
+    REPO_NAME       = "post-onboarding-docker"
+    CLUSTER_NAME    = "flask-ecs-cluster"
+    SERVICE_NAME    = "flask-service"
+    IMAGE_TAG       = "${env.BUILD_NUMBER}"
+    CREDENTIALS_ID  = "aws-creds"
+    GIT_URL         = "https://github.com/vaibhav06-p/post-onboarding-docker-ecs.git"
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        echo "Cloning ${GIT_URL}"
+        // for public repo:
+        sh "rm -rf repo || true"
+        sh "git clone ${GIT_URL} repo"
+        dir('repo') {
+          sh 'ls -la'
+        }
+      }
+    }
+
+    stage('Build image') {
+      steps {
+        dir('repo') {
+          sh "docker build -t ${REPO_NAME}:${IMAGE_TAG} ."
+        }
+      }
+    }
+
+    stage('Login to ECR') {
+      steps {
+        withAWS(credentials: env.CREDENTIALS_ID, region: env.AWS_REGION) {
+          sh """
+            aws ecr get-login-password --region ${AWS_REGION} \
+              | docker login --username AWS --password-stdin ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+          """
+        }
+      }
+    }
+
+    stage('Tag & Push') {
+      steps {
+        dir('repo') {
+          script {
+            def fullImage = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${REPO_NAME}:${IMAGE_TAG}"
+            sh "docker tag ${REPO_NAME}:${IMAGE_TAG} ${fullImage}"
+            sh "docker push ${fullImage}"
+            // optional latest tag
+            sh "docker tag ${fullImage} ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${REPO_NAME}:latest || true"
+            sh "docker push ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${REPO_NAME}:latest || true"
+          }
+        }
+      }
+    }
+
+    stage('Deploy to ECS') {
+      steps {
+        withAWS(credentials: env.CREDENTIALS_ID, region: env.AWS_REGION) {
+          sh """
+            aws ecs update-service \
+              --cluster ${CLUSTER_NAME} \
+              --service ${SERVICE_NAME} \
+              --force-new-deployment \
+              --region ${AWS_REGION}
+          """
+        }
+      }
+    }
+  }
+
+  post {
+    success { echo "Deployed ${REPO_NAME}:${IMAGE_TAG} to ${SERVICE_NAME}" }
+    failure { echo "Pipeline failed — check console output" }
+  }
+}
